@@ -236,9 +236,42 @@ Without a stable `memory_key`, exact duplicates are still removed, but semantic
 contradictions cannot be identified reliably. This is intentional: silently
 guessing keys from arbitrary conversation text could invalidate unrelated facts.
 
+## Experimental hybrid engine (V3)
+
+`MemHawkV3` keeps V2's storage model (namespaces, versions, validity windows,
+deduplication, optional `memory_key`) and replaces retrieval:
+
+```python
+from memhawk.v3 import MemHawkV3
+
+memory = MemHawkV3(namespace="user-123")
+messages, history = memory.run_with_history(prompt, history)
+```
+
+- **No vector blending.** The prompt and a short textual context (the last two
+  history messages plus the prompt) are embedded as separate queries in a single
+  request. Prompts containing several questions get one extra query per question.
+- **Hybrid candidates.** Dense neighbours for every query are combined with BM25
+  matches from a local SQLite FTS5 index (`memhawk_v3_lexical.sqlite` next to the
+  Chroma database; standard library only) using weighted reciprocal rank fusion.
+- **Calibrated rejection.** A memory is injected only if its cosine distance to
+  one of the queries is below `max_cosine_distance` and within `relative_margin`
+  of that query's best match. Unrelated questions therefore receive no memory,
+  and the injected context stays small.
+- **Version collapse without keys.** Near-identical memories that contain the
+  same rare query terms (for example the same project name) are treated as
+  versions of one fact; only the newest is injected.
+- **Task prompts.** For EmbeddingGemma models, the recommended query and document
+  prompts are applied automatically (`query_prompt`, `document_prompt`).
+
+V3 uses its own `memory_v3` collection because its document embeddings use a
+document prompt. The thresholds were calibrated for `embeddinggemma-2` on the
+benchmark's dev split; re-calibrate `max_cosine_distance` and `relative_margin`
+on your own data when using another embedding model.
+
 ## Search context directly
 
-Both `MemHawk` and `MemHawkV2` support searching stored memories with a query,
+`MemHawk`, `MemHawkV2` and `MemHawkV3` support searching stored memories with a query,
 without supplying or archiving conversation history:
 
 ```python
@@ -405,95 +438,134 @@ python -c "from memhawk import MemHawk; MemHawk().demo(model='qwen3.5')"
 
 Enter `exit` or `quit` to stop. Remaining history is saved during shutdown.
 
-## Retrieval benchmark
+## Benchmark
 
-MemHawk includes a boundary-oriented benchmark with 26 stored memories and 29
-retrieval cases. In addition to direct questions, it deliberately tests difficult
-conditions:
+The benchmark measures what matters in a real chat application, not how well an
+engine fits a fixed list of questions. Every engine receives raw conversations
+turn by turn, exactly as an application would drive it (`run()` per turn,
+`save_history()` at the end of each session). Questions ("probes") are asked
+between sessions. Quality, cost per turn, latency and storage growth are measured
+in the same run.
 
-- semantically similar memories and near-duplicate entity names,
-- current facts competing with explicitly superseded information,
-- vague follow-up questions that depend on conversation history,
-- history that conflicts with an explicit topic change,
-- English memories queried in German,
-- questions requiring multiple memories,
-- long, distracting conversation history,
-- and questions whose answers were never stored.
+### What it measures
 
-From a source checkout, run the benchmark against the default embedding endpoint
-at `http://localhost:11434/v1`:
+Each probe is scored from the evidence (the fact values) contained in the
+retrieved memories, not from document IDs, so an engine may store and chunk
+memories however it likes.
+
+| Metric | Meaning |
+| --- | --- |
+| Success | Strict: every expected fact retrieved, no stale/conflicting memory injected, and nothing injected for unanswerable questions. Reported with a 95% bootstrap interval. |
+| Recall, MRR | Share of required facts found, and rank of the first relevant memory. |
+| Reject | Unanswerable questions that correctly received no memory. |
+| Stale | Probes where an outdated or conflicting memory was injected without the correct one next to it. |
+| CtxPrec, Tok/q | Share of injected context that is actually relevant, and injected tokens per question. |
+| Cost per turn | Embedding requests, embedded texts and tokens, vector-store calls, p50/p95 latency, and engine time excluding the embedding server. |
+| Storage | Stored documents per 100 turns and exact duplicates. |
+
+Probe kinds cover direct questions, facts that changed over time, German questions
+about English memories and vice versa, pronoun follow-ups that need the live
+history, explicit topic switches against misleading history, unrelated noisy
+history, questions needing two facts, name variants (typos, German genitive
+forms such as "Asters Deadline", German city names and short company names),
+and two kinds of unanswerable questions (an unknown entity of a known type, and
+a topic that was never discussed). Name variants guard against rules that only
+work when a name is spelled exactly as stored.
+
+### Guarding against overfitting
+
+- **Generated scenarios** (`benchmarks/generator.py`): each seed creates new
+  entities, values, orderings, filler conversations and probes. Look-alike
+  entities (Aster/Astra, Kyoto/Tokyo, two pets called Luna) and facts that change
+  over time are built in.
+- **Disjoint splits**: every phrasing template, entity and filler exchange exists
+  in a `dev` pool and a separate `holdout` pool. Tune on `dev`; judge on
+  `holdout`. Holdout failures are hidden in the console and in the JSON report
+  unless `--reveal-holdout` is passed.
+- **Hand-written scenarios** (`benchmarks/data/`): messy, realistic chats in
+  German and English with long answers, implicit decisions and typos, also split
+  into dev and holdout.
+- **Statistics**: bootstrap confidence intervals and a paired comparison against
+  the first engine show whether a difference is larger than noise.
+- **No oracle metadata**: engines only see the conversation. `v2-keys` is a
+  separate, clearly labelled upper bound that receives perfect `memory_key`
+  annotations, so you can see how much V2 depends on information a real
+  application rarely has.
+
+### Running it
+
+From a source checkout, with an OpenAI-compatible embedding endpoint at
+`http://localhost:11434/v1`:
 
 ```bash
-python benchmarks/run_benchmark.py
+python benchmarks/run_benchmark.py --engines v1,v2,v2-keys
 ```
 
-With the repository's Conda environment:
+Useful options:
 
 ```bash
-conda run -n memhawk python benchmarks/run_benchmark.py
+# Larger memory stores and more seeds for tighter confidence intervals
+python benchmarks/run_benchmark.py --size large --seeds 5
+
+# Another embedding model or endpoint
+python benchmarks/run_benchmark.py --embed-model nomic-embed-text-v2-moe
+
+# Try an engine setting (any constructor argument)
+python benchmarks/run_benchmark.py --set v2.max_retrieval_distance=1.0
+
+# Only the dev split while tuning, with more failure details
+python benchmarks/run_benchmark.py --splits dev --show-failures 30
+
+# Harness smoke test without an embedding server (quality numbers meaningless)
+python benchmarks/run_benchmark.py --offline --size small --seeds 1
 ```
 
-The report compares prompt-only retrieval with MemHawk's prompt-first history
-strategy and measures:
+The API key can be supplied with `--api-key` or `MEMHAWK_API_KEY`;
+`MEMHAWK_API_URL` and `MEMHAWK_EMBED_MODEL` are also supported.
 
-- Hit Rate at K (`Hit@K`)
-- Top-1 accuracy
-- Mean Reciprocal Rank (`MRR`)
-- Precision and Recall at K (`P@K`, `R@K`)
-- rejection and false-positive rates for unknown information
-- contamination rate for obsolete or explicitly conflicting memories
-- strict overall accuracy, requiring complete recall and no forbidden memory
-- median and 95th-percentile retrieval latency
-- average number of returned documents
-- context reduction relative to injecting the entire memory corpus
-
-Results are also broken down by scenario category and by `easy`, `medium`, and
-`hard` difficulty. Misses, partial multi-memory results, false positives, and
-relevant memories ranked below position one are printed individually.
-
-Specify another OpenAI-compatible endpoint or embedding model when needed:
-
-```bash
-python benchmarks/run_benchmark.py \
-  --api-url http://localhost:11434/v1 \
-  --embed-model embeddinggemma-2
-```
-
-The benchmark uses the original engine by default. Test the version-aware engine
-against the same cases with:
-
-```bash
-python benchmarks/run_benchmark.py --engine v2
-```
-
-The API key can be supplied with `--api-key` or the `MEMHAWK_API_KEY` environment
-variable. `MEMHAWK_API_URL` and `MEMHAWK_EMBED_MODEL` are also supported.
-
-Write a machine-readable report and enforce quality gates in CI:
+Write a JSON report and enforce quality gates (evaluated on the holdout split for
+every engine) in CI:
 
 ```bash
 python benchmarks/run_benchmark.py \
   --json-output benchmark-report.json \
-  --min-hit-rate 0.95 \
-  --min-mrr 0.70 \
-  --min-rejection-rate 0.50 \
-  --min-overall-accuracy 0.20 \
-  --max-contamination-rate 0.95
+  --min-success 0.5 --min-rejection 0.5 --max-contamination 0.3
 ```
 
-The maximum retrieval distance defaults to the engine value of `1.2`. Because
-distance distributions differ between embedding models, use `--max-distance` to
-evaluate and tune the threshold for the selected model.
+### Reference results
 
-One warm-up retrieval is performed before latency measurement. Change it with
-`--warmup-runs` or set it to `0` when cold-start performance is the target.
+`embeddinggemma-2`, `--size medium --seeds 3`, generated and hand-written
+scenarios, 724 chat turns. Success on the holdout split (184 probes), with the
+95% bootstrap interval:
 
-The dataset is stored in `benchmarks/dataset.json` and can be extended with
-project-specific memories and queries. Every case declares one or more
-`relevant_memory_ids` as ground truth. Negative cases use
-`"expect_no_result": true` and an empty ground-truth list. Cases can also declare
-`forbidden_memory_ids` to detect obsolete or confusable results that must not be
-injected alongside the correct memory.
+| Engine | Success | Reject | Stale | Tokens/question | Embedded texts/turn | Turn latency p50 |
+| --- | --- | --- | --- | --- | --- | --- |
+| v1 | 46.2% (39-53%) | 0% | 90% | 94 | 6.4 | 62 ms |
+| v2 | 46.2% (39-53%) | 0% | 90% | 94 | 4.8 | 62 ms |
+| v2-keys (oracle) | 65.8% (59-72%) | 0% | 31% | 94 | 4.8 | 62 ms |
+| v3 | 66.3% (59-73%) | 50% | 56% | 58 | 1.8 | 36 ms |
+
+V3 vs. V1 on identical holdout probes: +20.1 points (95% CI +13.0 to +27.2).
+V3 matches V2 with perfect memory keys (+0.5 points, not significant) without
+needing any keys. Without memory keys, V2 retrieves exactly what V1 retrieves.
+"Stale" counts probes where an outdated version or a memory about a different
+entity was injected next to (or instead of) the correct one.
+
+Known weak spots: questions about unknown entities of a known type (for example
+an unlisted project's deadline), pronoun follow-ups and explicit topic switches
+for all engines; for V3 additionally short German questions with inflected names
+("Was steht auf Lunas Rezept?"), which its distance gate can reject.
+
+### Adding scenarios and engines
+
+Project-specific conversations can be added with `--scenario-file my.json`, using
+the format documented in `benchmarks/scenarios.py`. Each probe lists the evidence
+it `expect`s and, optionally, stale or conflicting evidence it must not get
+(`forbid`). Scenarios are validated: expected evidence must have been said before
+the probe and must not appear in the question or its history.
+
+To benchmark a new engine, subclass `EngineAdapter` in `benchmarks/engines.py`
+and register it in `ENGINES`.
 
 ## Development and tests
 
@@ -510,8 +582,10 @@ conda run -n memhawk python -m unittest discover -s tests -v
 ```
 
 The tests cover prompt dominance, history recency, embedding magnitude, no-history
-behavior, the query vector passed into retrieval, dataset integrity, and the
-benchmark metric calculations. Version-aware tests additionally cover
+behavior, the query vector passed into retrieval, scenario generation and
+validation, split separation, name-variant probes, scoring, and an offline benchmark run. V3 tests cover
+version collapse without keys, rejection of unrelated questions, embedding request
+count, and the lexical index. Version-aware tests additionally cover
 supersession, deduplication, namespace isolation, repeated archival, and validity
 windows.
 
@@ -520,13 +594,22 @@ windows.
 ```text
 MemHawk/
 ├── benchmarks/
-│   ├── dataset.json             # Retrieval ground truth
-│   └── run_benchmark.py         # Real-model benchmark CLI
+│   ├── data/                    # Hand-written dev and holdout scenarios
+│   ├── engines.py               # Engine adapters and cost instrumentation
+│   ├── generator.py             # Seeded scenario generator
+│   ├── metrics.py               # Scoring and bootstrap statistics
+│   ├── run_benchmark.py         # Benchmark CLI
+│   └── scenarios.py             # Scenario format and validation
 ├── memhawk/
 │   ├── __init__.py              # Original implementation and optional demo
-│   └── v2.py                    # Experimental version-aware implementation
+│   ├── v2.py                    # Experimental version-aware implementation
+│   └── v3.py                    # Experimental hybrid retrieval implementation
 ├── tests/
-│   └── test_retrieval_embedding.py
+│   ├── test_benchmark.py
+│   ├── test_retrieval_embedding.py
+│   ├── test_search_context.py
+│   ├── test_v2.py
+│   └── test_v3.py
 ├── requirements.txt
 ├── setup.py
 ├── LICENCE

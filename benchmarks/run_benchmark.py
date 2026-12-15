@@ -1,652 +1,588 @@
-"""Benchmark MemHawk retrieval with a real embedding endpoint."""
+"""Benchmark MemHawk engines by replaying realistic chat scenarios.
+
+Every engine receives the raw conversation turn by turn, exactly like a chat
+application would drive it. Probes are asked between sessions and scored from
+the evidence contained in the retrieved memories. Quality, cost per turn,
+latency and storage growth are measured in the same run.
+
+Tune on the ``dev`` split. Judge on the ``holdout`` split, whose phrasings,
+entities and filler conversations never appear in ``dev``.
+"""
 
 from __future__ import annotations
 
 import argparse
+import ast
 import json
-import math
 import os
-import statistics
 import sys
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
-
-import chromadb
-from openai import OpenAI
-
+from typing import Any, Callable
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from memhawk import MemHawk
-from memhawk.v2 import MemHawkV2
+from benchmarks.engines import (  # noqa: E402
+    ENGINES,
+    HashingEmbeddings,
+    InstrumentedCollection,
+    InstrumentedEmbeddings,
+    Meter,
+)
+from benchmarks.generator import SIZES, SPLITS, generate_suite  # noqa: E402
+from benchmarks.metrics import (  # noqa: E402
+    CHARS_PER_TOKEN,
+    breakdown,
+    paired_difference,
+    score_probe,
+    summarize_costs,
+    summarize_probes,
+)
+from benchmarks.scenarios import (  # noqa: E402
+    load_handwritten,
+    load_scenario_file,
+    normalize,
+)
+
+BASE_TIME = datetime(2026, 1, 5, 9, 0, tzinfo=timezone.utc)
+SUITES = ("generated", "handwritten")
+KIND_ORDER = (
+    "direct", "updated", "crosslingual", "followup", "topic_switch",
+    "noisy_history", "multi", "typo", "inflection", "alias",
+    "negative_entity", "negative_slot",
+)
 
 
-DEFAULT_DATASET = Path(__file__).with_name("dataset.json")
+# -- scenario execution -----------------------------------------------------
 
-
-def load_dataset(path: Path) -> dict[str, Any]:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    memories = data.get("memories", [])
-    cases = data.get("cases", [])
-    memory_ids = [memory["id"] for memory in memories]
-    documents = [memory["document"] for memory in memories]
-    case_ids = [case["id"] for case in cases]
-
-    if not memories or not cases:
-        raise ValueError("The benchmark dataset needs memories and cases")
-    if len(memory_ids) != len(set(memory_ids)):
-        raise ValueError("Memory IDs must be unique")
-    if len(documents) != len(set(documents)):
-        raise ValueError("Memory documents must be unique")
-    if len(case_ids) != len(set(case_ids)):
-        raise ValueError("Case IDs must be unique")
-
-    known_ids = set(memory_ids)
-    for case in cases:
-        expected = set(case.get("relevant_memory_ids", []))
-        expects_no_result = case.get("expect_no_result", False)
-        if not expected and not expects_no_result:
-            raise ValueError(
-                f"Case {case.get('id')} needs relevant memories or expect_no_result"
-            )
-        if expected and expects_no_result:
-            raise ValueError(
-                f"Case {case.get('id')} cannot expect memories and no result"
-            )
-        if not case.get("category") or not case.get("difficulty"):
-            raise ValueError(
-                f"Case {case.get('id')} needs category and difficulty labels"
-            )
-        if case["difficulty"] not in {"easy", "medium", "hard"}:
-            raise ValueError(
-                f"Case {case.get('id')} has an invalid difficulty label"
-            )
-        unknown = expected - known_ids
-        if unknown:
-            raise ValueError(
-                f"Case {case.get('id')} references unknown memories: {sorted(unknown)}"
-            )
-        forbidden = set(case.get("forbidden_memory_ids", []))
-        unknown_forbidden = forbidden - known_ids
-        if unknown_forbidden:
-            raise ValueError(
-                f"Case {case.get('id')} forbids unknown memories: "
-                f"{sorted(unknown_forbidden)}"
-            )
-        overlap = expected & forbidden
-        if overlap:
-            raise ValueError(
-                f"Case {case.get('id')} expects and forbids: {sorted(overlap)}"
-            )
-    return data
-
-
-def percentile(values: list[float], percentage: float) -> float:
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    index = max(0, math.ceil(percentage * len(ordered)) - 1)
-    return ordered[index]
-
-
-def create_engine(
-    embedding_client: Any,
-    collection: Any,
-    prompt_weight: float,
-    history_decay: float,
-    top_k: int,
-    candidates: int,
-    max_distance: float,
-    embed_model: str,
-    engine_version: str,
+def _measured(
+    meter: Meter, sink: list[dict[str, Any]], function: Callable, *args: Any
 ) -> Any:
-    if engine_version == "v2":
-        return MemHawkV2(
-            api_client=SimpleNamespace(embeddings=embedding_client),
-            collection=collection,
-            namespace="benchmark",
-            embed_model=embed_model,
-            top_k_retrieval=top_k,
-            retrieval_per_query_k=candidates,
-            max_retrieval_distance=max_distance,
-            current_prompt_weight=prompt_weight,
-            history_decay=history_decay,
-            recency_tiebreak_weight=0.0,
-        )
-
-    engine = MemHawk.__new__(MemHawk)
-    engine.api_client = SimpleNamespace(embeddings=embedding_client)
-    engine.collection = collection
-    engine.embed_model = embed_model
-    engine.current_prompt_weight = prompt_weight
-    engine.history_decay = history_decay
-    engine.top_k_retrieval = top_k
-    engine.retrieval_per_query_k = candidates
-    engine.max_retrieval_distance = max_distance
-    return engine
+    before = meter.snapshot()
+    started = time.perf_counter()
+    result = function(*args)
+    record = meter.delta(before)
+    record["wall_ms"] = (time.perf_counter() - started) * 1000.0
+    sink.append(record)
+    return result
 
 
-def populate_collection(
-    collection: Any,
-    embedding_client: Any,
+def run_scenario(
+    adapter_cls: type,
+    scenario: dict[str, Any],
+    embeddings: Any,
+    chroma: Any,
     embed_model: str,
-    memories: list[dict[str, Any]],
-    engine_version: str,
-) -> None:
-    documents = [memory["document"] for memory in memories]
-    response = embedding_client.create(model=embed_model, input=documents)
-    metadatas = []
-    for memory in memories:
-        source_metadata = memory.get("metadata", {})
-        if engine_version == "v2":
-            status = source_metadata.get("status", "current")
-            metadatas.append(
-                {
-                    "benchmark_id": memory["id"],
-                    "namespace": "benchmark",
-                    "status": (
-                        "superseded" if status == "superseded" else "active"
-                    ),
-                    "version": int(source_metadata.get("version", 1)),
-                    "memory_key": source_metadata.get("memory_key", memory["id"]),
-                    "content_hash": MemHawkV2._content_hash(memory["document"]),
-                    "created_at": source_metadata.get(
-                        "timestamp", "2026-01-01T00:00:00+00:00"
-                    ),
-                }
-            )
-        else:
-            metadatas.append({"benchmark_id": memory["id"], **source_metadata})
-
-    collection.add(
-        ids=[memory["id"] for memory in memories],
-        documents=documents,
-        embeddings=[item.embedding for item in response.data],
-        metadatas=metadatas,
-    )
-
-
-def mean_or_zero(values: list[float]) -> float:
-    return statistics.fmean(values) if values else 0.0
-
-
-def summarize_cases(case_results: list[dict[str, Any]]) -> dict[str, Any]:
-    positives = [result for result in case_results if not result["is_negative"]]
-    negatives = [result for result in case_results if result["is_negative"]]
-    contamination_cases = [
-        result for result in case_results if result["forbidden"]
-    ]
-    rejection_rate = (
-        mean_or_zero([float(result["rejected"]) for result in negatives])
-        if negatives
-        else None
-    )
-    return {
-        "case_count": len(case_results),
-        "positive_case_count": len(positives),
-        "negative_case_count": len(negatives),
-        "overall_accuracy": mean_or_zero(
-            [float(result["correct"]) for result in case_results]
-        ),
-        "hit_rate_at_k": mean_or_zero(
-            [float(result["hit"]) for result in positives]
-        ),
-        "top1_accuracy": mean_or_zero(
-            [float(result["top1"]) for result in positives]
-        ),
-        "mrr": mean_or_zero(
-            [result["reciprocal_rank"] for result in positives]
-        ),
-        "precision_at_k": mean_or_zero(
-            [result["precision_at_k"] for result in positives]
-        ),
-        "recall_at_k": mean_or_zero(
-            [result["recall_at_k"] for result in positives]
-        ),
-        "rejection_rate": rejection_rate,
-        "false_positive_rate": 1.0 - rejection_rate if negatives else None,
-        "contamination_rate": (
-            mean_or_zero(
-                [float(result["contaminated"]) for result in contamination_cases]
-            )
-            if contamination_cases
-            else None
-        ),
-    }
-
-
-def build_breakdown(
-    case_results: list[dict[str, Any]], label: str
-) -> dict[str, dict[str, Any]]:
-    values = sorted({result[label] for result in case_results})
-    return {
-        value: summarize_cases(
-            [result for result in case_results if result[label] == value]
-        )
-        for value in values
-    }
-
-
-def evaluate_profile(
-    name: str,
-    engine: Any,
-    collection: Any,
-    dataset: dict[str, Any],
-    top_k: int,
+    overrides: dict[str, Any],
+    top_k: int | None,
 ) -> dict[str, Any]:
-    document_to_id = {
-        memory["document"]: memory["id"] for memory in dataset["memories"]
-    }
-    corpus_characters = sum(
-        len(memory["document"]) for memory in dataset["memories"]
-    )
-    case_results = []
-    latencies_ms = []
-
-    for case in dataset["cases"]:
-        started = time.perf_counter()
-        documents = engine.retrieve_context(
-            case["query"],
-            history=case.get("history", []),
-            collection=collection,
-            top_k=top_k,
+    meter = Meter()
+    raw_collection = chroma.create_collection(f"bench-{uuid.uuid4().hex}")
+    try:
+        adapter = adapter_cls(
+            InstrumentedEmbeddings(embeddings, meter),
+            InstrumentedCollection(raw_collection, meter),
+            embed_model,
+            overrides,
         )
-        latencies_ms.append((time.perf_counter() - started) * 1000)
+        probes_by_session: dict[int, list[dict[str, Any]]] = {}
+        for checkpoint in scenario.get("checkpoints", []):
+            probes_by_session.setdefault(checkpoint["after_session"], []).extend(
+                checkpoint["probes"]
+            )
 
-        retrieved_ids = [document_to_id[document] for document in documents]
-        relevant = set(case.get("relevant_memory_ids", []))
-        forbidden = set(case.get("forbidden_memory_ids", []))
-        is_negative = case.get("expect_no_result", False)
-        relevant_ranks = [
-            rank
-            for rank, memory_id in enumerate(retrieved_ids, start=1)
-            if memory_id in relevant
-        ]
-        relevant_found = len(set(retrieved_ids) & relevant)
-        retrieved_characters = sum(len(document) for document in documents)
-        hit = bool(relevant_ranks) if not is_negative else False
-        complete_recall = (
-            relevant_found == len(relevant) if not is_negative else False
-        )
-        forbidden_retrieved = [
-            memory_id for memory_id in retrieved_ids if memory_id in forbidden
-        ]
-        contaminated = bool(forbidden_retrieved)
-        rejected = not retrieved_ids if is_negative else False
-        case_results.append(
-            {
-                "id": case["id"],
-                "category": case["category"],
-                "difficulty": case["difficulty"],
-                "expected": sorted(relevant),
-                "forbidden": sorted(forbidden),
-                "forbidden_retrieved": forbidden_retrieved,
-                "retrieved": retrieved_ids,
-                "is_negative": is_negative,
-                "correct": (
-                    rejected
-                    if is_negative
-                    else complete_recall and not contaminated
-                ),
-                "hit": hit,
-                "complete_recall": complete_recall,
-                "contaminated": contaminated,
-                "top1": bool(relevant_ranks and relevant_ranks[0] == 1),
-                "rejected": rejected,
-                "reciprocal_rank": (
-                    1.0 / relevant_ranks[0] if relevant_ranks else 0.0
-                ),
-                "precision_at_k": (
-                    relevant_found / top_k if not is_negative else None
-                ),
-                "recall_at_k": (
-                    relevant_found / len(relevant) if not is_negative else None
-                ),
-                "context_reduction": 1.0
-                - (retrieved_characters / corpus_characters),
-            }
-        )
+        turn_costs: list[dict[str, Any]] = []
+        session_costs: list[dict[str, Any]] = []
+        probe_costs: list[dict[str, Any]] = []
+        results: list[dict[str, Any]] = []
+        turns = 0
+        for index, session in enumerate(scenario["sessions"]):
+            adapter.set_time(BASE_TIME + timedelta(days=session.get("day", index)))
+            history: list[dict[str, Any]] = []
+            for turn in session["turns"]:
+                history = _measured(meter, turn_costs, adapter.chat_turn, turn, history)
+                turns += 1
+            _measured(meter, session_costs, adapter.end_session, history)
 
-    summary = summarize_cases(case_results)
+            for probe in probes_by_session.get(index, []):
+                documents = _measured(
+                    meter,
+                    probe_costs,
+                    adapter.retrieve,
+                    probe["query"],
+                    probe.get("history", []),
+                    top_k,
+                )
+                result = score_probe(probe, documents)
+                result.update(
+                    uid=f"{scenario['id']}/{probe['id']}",
+                    scenario=scenario["id"],
+                    suite=scenario.get("suite", "custom"),
+                    split=scenario["split"],
+                    kind=probe["kind"],
+                    query=probe["query"],
+                    expect=probe.get("expect", []),
+                    forbid=probe.get("forbid", []),
+                    retrieved=documents,
+                )
+                results.append(result)
+
+        stored = raw_collection.get(include=["documents"]).get("documents") or []
+        storage = {
+            "turns": turns,
+            "documents": len(stored),
+            "chars": sum(len(document) for document in stored),
+            "duplicates": len(stored) - len({normalize(d) for d in stored}),
+        }
+    finally:
+        chroma.delete_collection(raw_collection.name)
+
     return {
-        "name": name,
-        **summary,
-        "average_returned": statistics.fmean(
-            len(result["retrieved"]) for result in case_results
-        ),
-        "average_context_reduction": statistics.fmean(
-            result["context_reduction"] for result in case_results
-        ),
-        "latency_ms": {
-            "mean": statistics.fmean(latencies_ms),
-            "p50": percentile(latencies_ms, 0.50),
-            "p95": percentile(latencies_ms, 0.95),
-        },
-        "category_breakdown": build_breakdown(case_results, "category"),
-        "difficulty_breakdown": build_breakdown(case_results, "difficulty"),
-        "cases": case_results,
+        "results": results,
+        "turn_costs": turn_costs,
+        "session_costs": session_costs,
+        "probe_costs": probe_costs,
+        "storage": storage,
+        "settings": adapter.configuration(),
     }
+
+
+def evaluate_engine(
+    name: str,
+    scenarios: list[dict[str, Any]],
+    embeddings: Any,
+    chroma: Any,
+    args: argparse.Namespace,
+    overrides: dict[str, Any],
+) -> dict[str, Any]:
+    adapter_cls = ENGINES[name]
+    results: list[dict[str, Any]] = []
+    turn_costs: list[dict[str, Any]] = []
+    session_costs: list[dict[str, Any]] = []
+    probe_costs: list[dict[str, Any]] = []
+    storage = {"turns": 0, "documents": 0, "chars": 0, "duplicates": 0}
+    settings: dict[str, Any] = {}
+
+    for position, scenario in enumerate(scenarios, start=1):
+        print(
+            f"[{name}] {position}/{len(scenarios)} {scenario['id']}",
+            file=sys.stderr,
+            flush=True,
+        )
+        outcome = run_scenario(
+            adapter_cls, scenario, embeddings, chroma,
+            args.embed_model, overrides, args.top_k,
+        )
+        results += outcome["results"]
+        turn_costs += outcome["turn_costs"]
+        session_costs += outcome["session_costs"]
+        probe_costs += outcome["probe_costs"]
+        for key in storage:
+            storage[key] += outcome["storage"][key]
+        settings = outcome["settings"]
+
+    splits = sorted({r["split"] for r in results})
+    return {
+        "description": adapter_cls.description,
+        "settings": settings,
+        "quality": {
+            split: summarize_probes(
+                [r for r in results if r["split"] == split], args.bootstrap
+            )
+            for split in splits
+        },
+        "by_kind": {
+            split: breakdown([r for r in results if r["split"] == split], "kind")
+            for split in splits
+        },
+        "by_suite": {
+            split: breakdown([r for r in results if r["split"] == split], "suite")
+            for split in splits
+        },
+        "costs": {
+            "turn": summarize_costs(turn_costs),
+            "session_end": summarize_costs(session_costs),
+            "probe": summarize_costs(probe_costs),
+        },
+        "storage": {
+            **storage,
+            "documents_per_100_turns": (
+                100.0 * storage["documents"] / storage["turns"]
+                if storage["turns"] else None
+            ),
+            "stored_tokens_per_turn": (
+                storage["chars"] / CHARS_PER_TOKEN / storage["turns"]
+                if storage["turns"] else None
+            ),
+        },
+        "results": results,
+    }
+
+
+def build_scenarios(args: argparse.Namespace) -> list[dict[str, Any]]:
+    splits = tuple(args.splits)
+    scenarios: list[dict[str, Any]] = []
+    if "generated" in args.suites:
+        seeds = list(range(args.seed_offset, args.seed_offset + args.seeds))
+        scenarios += generate_suite(seeds, splits, args.size)
+    if "handwritten" in args.suites:
+        scenarios += load_handwritten(splits)
+    for path in args.scenario_file:
+        scenarios += [s for s in load_scenario_file(path) if s["split"] in splits]
+    return scenarios
 
 
 def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
-    dataset = load_dataset(args.dataset)
-    api_client = OpenAI(base_url=args.api_url, api_key=args.api_key)
-    embedding_client = api_client.embeddings
+    import chromadb
 
-    chroma_client = chromadb.Client()
-    collection = chroma_client.get_or_create_collection(
-        name=f"memhawk-benchmark-{uuid.uuid4().hex}"
-    )
-    populate_collection(
-        collection,
-        embedding_client,
-        args.embed_model,
-        dataset["memories"],
-        args.engine,
-    )
+    scenarios = build_scenarios(args)
+    if not scenarios:
+        raise SystemExit("No scenarios selected")
 
-    candidates = min(args.candidates, len(dataset["memories"]))
-    profile_weights = (
-        [("prompt_only", 1.0), ("prompt_first_history", args.prompt_weight)]
-        if args.profile == "both"
-        else [
-            (
-                args.profile,
-                1.0 if args.profile == "prompt_only" else args.prompt_weight,
+    if args.offline:
+        embeddings: Any = HashingEmbeddings()
+    else:
+        from openai import OpenAI
+
+        embeddings = OpenAI(base_url=args.api_url, api_key=args.api_key).embeddings
+        for _ in range(args.warmup_runs):
+            embeddings.create(model=args.embed_model, input="warm-up")
+
+    chroma = chromadb.EphemeralClient()
+    engines = {}
+    for name in args.engines:
+        engines[name] = evaluate_engine(
+            name, scenarios, embeddings, chroma, args, args.overrides.get(name, {})
+        )
+
+    comparisons = []
+    names = list(engines)
+    for candidate in names[1:]:
+        for split in args.splits:
+            baseline_results = [
+                r for r in engines[names[0]]["results"] if r["split"] == split
+            ]
+            candidate_results = [
+                r for r in engines[candidate]["results"] if r["split"] == split
+            ]
+            difference = paired_difference(
+                baseline_results, candidate_results, args.bootstrap
             )
-        ]
-    )
-    warmup_engine = create_engine(
-        embedding_client=embedding_client,
-        collection=collection,
-        prompt_weight=args.prompt_weight,
-        history_decay=args.history_decay,
-        top_k=args.top_k,
-        candidates=candidates,
-        max_distance=args.max_distance,
-        embed_model=args.embed_model,
-        engine_version=args.engine,
-    )
-    warmup_case = dataset["cases"][0]
-    for _ in range(args.warmup_runs):
-        warmup_engine.retrieve_context(
-            warmup_case["query"],
-            history=warmup_case.get("history", []),
-            collection=collection,
-            top_k=args.top_k,
-        )
-
-    profiles = []
-    for name, prompt_weight in profile_weights:
-        engine = create_engine(
-            embedding_client=embedding_client,
-            collection=collection,
-            prompt_weight=prompt_weight,
-            history_decay=args.history_decay,
-            top_k=args.top_k,
-            candidates=candidates,
-            max_distance=args.max_distance,
-            embed_model=args.embed_model,
-            engine_version=args.engine,
-        )
-        profiles.append(
-            evaluate_profile(name, engine, collection, dataset, args.top_k)
-        )
+            if difference:
+                comparisons.append(
+                    {
+                        "baseline": names[0],
+                        "candidate": candidate,
+                        "split": split,
+                        **difference,
+                    }
+                )
 
     return {
-        "benchmark": dataset.get("name", args.dataset.stem),
-        "api_url": args.api_url,
+        "benchmark": "memhawk-replay",
         "configuration": {
-            "engine": args.engine,
-            "embed_model": args.embed_model,
+            "engines": names,
+            "suites": list(args.suites),
+            "splits": list(args.splits),
+            "size": args.size,
+            "seeds": list(range(args.seed_offset, args.seed_offset + args.seeds)),
+            "embedding": "offline-hashing" if args.offline else args.embed_model,
+            "api_url": None if args.offline else args.api_url,
             "top_k": args.top_k,
-            "candidates": candidates,
-            "max_distance": args.max_distance,
-            "prompt_weight": args.prompt_weight,
-            "history_decay": args.history_decay,
-            "warmup_runs": args.warmup_runs,
+            "scenarios": len(scenarios),
+            "turns": sum(
+                len(session["turns"])
+                for scenario in scenarios
+                for session in scenario["sessions"]
+            ),
         },
-        "profiles": profiles,
+        "engines": engines,
+        "comparisons": comparisons,
     }
 
 
-def print_report(report: dict[str, Any]) -> None:
+# -- reporting --------------------------------------------------------------
+
+def _pct(value: float | None) -> str:
+    return "-" if value is None else f"{value:.1%}"
+
+
+def _num(value: float | None, digits: int = 2) -> str:
+    return "-" if value is None else f"{value:.{digits}f}"
+
+
+def _ci(interval: tuple[float, float] | None) -> str:
+    if not interval:
+        return "-"
+    return f"{interval[0]:.0%}-{interval[1]:.0%}"
+
+
+def print_report(report: dict[str, Any], args: argparse.Namespace) -> None:
     config = report["configuration"]
-    print(f"Benchmark: {report['benchmark']}")
+    engines = report["engines"]
     print(
-        f"Engine: {config['engine']} | Embedding endpoint: {report['api_url']} | "
-        f"top_k={config['top_k']} | max_distance={config['max_distance']}"
+        f"\nMemHawk replay benchmark | embedding={config['embedding']} | "
+        f"size={config['size']} | seeds={len(config['seeds'])} | "
+        f"scenarios={config['scenarios']} | turns={config['turns']}"
     )
-    print()
-    print(
-        f"{'Profile':<24} {'Pos':>4} {'Neg':>4} {'Hit@K':>7} {'Top1':>7} "
-        f"{'MRR':>7} {'P@K':>7} {'R@K':>7} {'Reject':>7} {'Contam':>7} "
-        f"{'Overall':>8}"
-    )
-    print("-" * 102)
-    for profile in report["profiles"]:
-        rejection = profile["rejection_rate"]
-        rejection_text = f"{rejection:.1%}" if rejection is not None else "-"
-        contamination = profile["contamination_rate"]
-        contamination_text = (
-            f"{contamination:.1%}" if contamination is not None else "-"
-        )
-        print(
-            f"{profile['name']:<24} "
-            f"{profile['positive_case_count']:>4} "
-            f"{profile['negative_case_count']:>4} "
-            f"{profile['hit_rate_at_k']:>7.1%} "
-            f"{profile['top1_accuracy']:>7.1%} "
-            f"{profile['mrr']:>7.3f} "
-            f"{profile['precision_at_k']:>7.3f} "
-            f"{profile['recall_at_k']:>7.3f} "
-            f"{rejection_text:>7} "
-            f"{contamination_text:>7} "
-            f"{profile['overall_accuracy']:>8.1%}"
-        )
+    if config["embedding"] == "offline-hashing":
+        print("NOTE: offline hashing embeddings - quality numbers are not meaningful.")
 
-    print()
-    print(
-        f"{'Profile':<24} {'Docs':>7} {'Mean ms':>9} {'P50 ms':>9} "
-        f"{'P95 ms':>9} {'Reduction':>10}"
-    )
-    print("-" * 72)
-    for profile in report["profiles"]:
-        latency = profile["latency_ms"]
+    for split in config["splits"]:
+        label = "TUNE ON THIS" if split == "dev" else "REPORT THIS"
+        print(f"\n== Quality: {split} ({label}) ==")
         print(
-            f"{profile['name']:<24} "
-            f"{profile['average_returned']:>7.2f} "
-            f"{latency['mean']:>9.2f} "
-            f"{latency['p50']:>9.2f} "
-            f"{latency['p95']:>9.2f} "
-            f"{profile['average_context_reduction']:>9.1%}"
+            f"{'Engine':<10} {'Probes':>6} {'Success':>8} {'95% CI':>9} "
+            f"{'Recall':>7} {'MRR':>6} {'Reject':>7} {'Stale':>6} "
+            f"{'CtxPrec':>8} {'Tok/q':>6} {'Docs/q':>6}"
         )
-
-    for profile in report["profiles"]:
-        print(f"\nBoundary breakdown for {profile['name']}:")
-        print(
-            f"{'Category':<24} {'Cases':>5} {'Accuracy':>9} "
-            f"{'Hit@K':>7} {'MRR':>7} {'Reject':>7} {'Contam':>7}"
-        )
-        print("-" * 74)
-        for category, metrics in profile["category_breakdown"].items():
-            rejection = metrics["rejection_rate"]
-            rejection_text = f"{rejection:.1%}" if rejection is not None else "-"
-            contamination = metrics["contamination_rate"]
-            contamination_text = (
-                f"{contamination:.1%}" if contamination is not None else "-"
-            )
+        for name, data in engines.items():
+            q = data["quality"].get(split)
+            if not q:
+                continue
             print(
-                f"{category:<24} "
-                f"{metrics['case_count']:>5} "
-                f"{metrics['overall_accuracy']:>9.1%} "
-                f"{metrics['hit_rate_at_k']:>7.1%} "
-                f"{metrics['mrr']:>7.3f} "
-                f"{rejection_text:>7} "
-                f"{contamination_text:>7}"
+                f"{name:<10} {q['probes']:>6} {_pct(q['success']):>8} "
+                f"{_ci(q['success_ci']):>9} {_pct(q['recall']):>7} "
+                f"{_num(q['mrr']):>6} {_pct(q['rejection']):>7} "
+                f"{_pct(q['contamination']):>6} {_pct(q['context_precision']):>8} "
+                f"{_num(q['tokens_per_probe'], 0):>6} {_num(q['returned'], 1):>6}"
             )
 
-        print(f"\nDifficulty breakdown for {profile['name']}:")
-        print(f"{'Difficulty':<24} {'Cases':>5} {'Accuracy':>9} {'Top1':>7}")
-        print("-" * 50)
-        for difficulty, metrics in profile["difficulty_breakdown"].items():
+        print(f"\nSuccess by probe kind ({split}):")
+        header = f"{'Kind':<16}" + "".join(f"{name:>10}" for name in engines)
+        print(header)
+        kinds = sorted(
+            {k for data in engines.values() for k in data["by_kind"].get(split, {})},
+            key=lambda k: (KIND_ORDER.index(k) if k in KIND_ORDER else 99, k),
+        )
+        for kind in kinds:
+            row = f"{kind:<16}"
+            for data in engines.values():
+                group = data["by_kind"].get(split, {}).get(kind)
+                row += f"{_pct(group['success']) if group else '-':>10}"
+            row += f"   (n={next(d['by_kind'][split][kind]['probes'] for d in engines.values() if kind in d['by_kind'].get(split, {}))})"
+            print(row)
+        suites = sorted(
+            {s for data in engines.values() for s in data["by_suite"].get(split, {})}
+        )
+        for suite in suites:
+            row = f"{'suite:' + suite:<16}"
+            for data in engines.values():
+                group = data["by_suite"].get(split, {}).get(suite)
+                row += f"{_pct(group['success']) if group else '-':>10}"
+            print(row)
+
+    print("\n== Cost (per chat turn | per probe) ==")
+    print(
+        f"{'Engine':<10} {'EmbReq':>7} {'EmbIn':>6} {'EmbTok':>7} {'DB':>5} "
+        f"{'ms p50':>7} {'ms p95':>7} {'own ms':>7} | {'EmbIn':>6} {'ms p50':>7} "
+        f"{'ms p95':>7} | {'Docs/100t':>9} {'Dup':>4}"
+    )
+    for name, data in engines.items():
+        turn = data["costs"]["turn"]
+        probe = data["costs"]["probe"]
+        storage = data["storage"]
+        print(
+            f"{name:<10} {_num(turn.get('embed_requests')):>7} "
+            f"{_num(turn.get('embed_inputs'), 1):>6} {_num(turn.get('embed_tokens'), 0):>7} "
+            f"{_num(turn.get('db_calls'), 1):>5} {_num(turn.get('wall_ms_p50'), 1):>7} "
+            f"{_num(turn.get('wall_ms_p95'), 1):>7} {_num(turn.get('engine_ms_mean'), 1):>7} | "
+            f"{_num(probe.get('embed_inputs'), 1):>6} {_num(probe.get('wall_ms_p50'), 1):>7} "
+            f"{_num(probe.get('wall_ms_p95'), 1):>7} | "
+            f"{_num(storage['documents_per_100_turns'], 1):>9} {storage['duplicates']:>4}"
+        )
+    print(
+        "EmbTok = embedded tokens (chars/4); own ms = wall time minus time "
+        "spent waiting for embeddings."
+    )
+
+    if report["comparisons"]:
+        print("\n== Paired comparison (success rate, same probes) ==")
+        for c in report["comparisons"]:
+            verdict = "significant" if c["significant"] else "not significant"
             print(
-                f"{difficulty:<24} "
-                f"{metrics['case_count']:>5} "
-                f"{metrics['overall_accuracy']:>9.1%} "
-                f"{metrics['top1_accuracy']:>7.1%}"
+                f"{c['candidate']} vs {c['baseline']} [{c['split']}]: "
+                f"{c['difference']:+.1%} (95% CI {c['ci'][0]:+.1%} to {c['ci'][1]:+.1%}), "
+                f"wins {c['wins']} / losses {c['losses']} -> {verdict}"
             )
 
-        issues = [
-            case
-            for case in profile["cases"]
-            if not case["correct"] or (not case["is_negative"] and not case["top1"])
-        ]
-        if issues:
-            print(f"\nBoundary cases for {profile['name']}:")
-            for case in issues:
-                if case["is_negative"]:
-                    issue = "false positive"
-                elif not case["hit"]:
-                    issue = "miss"
-                elif not case["complete_recall"]:
-                    issue = "partial recall"
-                elif case["contaminated"]:
-                    issue = "conflicting memory retrieved"
+    if args.show_failures:
+        visible = set(config["splits"]) if args.reveal_holdout else {"dev"}
+        for name, data in engines.items():
+            failures = [
+                r for r in data["results"] if not r["success"] and r["split"] in visible
+            ]
+            if not failures:
+                continue
+            print(f"\n== Failures for {name} ({', '.join(sorted(visible))}) ==")
+            for r in failures[: args.show_failures]:
+                if r["negative"]:
+                    reason = f"false positive ({r['returned']} docs)"
+                elif not r["hit"]:
+                    reason = "miss"
+                elif not r["complete"]:
+                    reason = "partial recall"
                 else:
-                    issue = "relevant result below rank 1"
-                print(
-                    f"  - {case['id']} ({issue}): expected={case['expected']}, "
-                    f"retrieved={case['retrieved']}, "
-                    f"forbidden={case['forbidden_retrieved']}"
-                )
+                    reason = "stale/conflicting memory injected"
+                print(f"- {r['uid']} [{r['kind']}] {reason}")
+                print(f"    query:  {r['query']}")
+                print(f"    expect: {r['expect']}  forbid: {r['forbid']}")
+                for document in r["retrieved"]:
+                    print(f"    got:    {' '.join(document.split())[:150]}")
+            if len(failures) > args.show_failures:
+                print(f"  ... {len(failures) - args.show_failures} more")
+        if not args.reveal_holdout and "holdout" in config["splits"]:
+            print(
+                "\nHoldout failures are hidden on purpose. Fix problems seen on dev "
+                "and use holdout only to confirm (--reveal-holdout to override)."
+            )
+
+
+def strip_holdout_details(report: dict[str, Any]) -> None:
+    for data in report["engines"].values():
+        for result in data["results"]:
+            if result["split"] == "holdout":
+                for key in ("query", "expect", "forbid", "retrieved"):
+                    result.pop(key, None)
+
+
+# -- command line -----------------------------------------------------------
+
+def parse_overrides(values: list[str]) -> dict[str, dict[str, Any]]:
+    overrides: dict[str, dict[str, Any]] = {}
+    for item in values:
+        target, _, raw_value = item.partition("=")
+        engine, _, setting = target.partition(".")
+        if not engine or not setting or not raw_value:
+            raise SystemExit(f"--set expects ENGINE.setting=value, got {item!r}")
+        if engine not in ENGINES:
+            raise SystemExit(f"--set refers to unknown engine {engine!r}")
+        try:
+            value: Any = ast.literal_eval(raw_value)
+        except (ValueError, SyntaxError):
+            value = raw_value
+        overrides.setdefault(engine, {})[setting] = value
+    return overrides
+
+
+def _csv(choices: tuple[str, ...]) -> Callable[[str], list[str]]:
+    def parse(value: str) -> list[str]:
+        items = [item.strip() for item in value.split(",") if item.strip()]
+        unknown = [item for item in items if item not in choices]
+        if unknown or not items:
+            raise argparse.ArgumentTypeError(
+                f"choose from {', '.join(choices)} (got {value!r})"
+            )
+        return items
+
+    return parse
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Measure MemHawk retrieval quality, latency, and context reduction."
+        description=(
+            "Replay chat scenarios through MemHawk engines and measure retrieval "
+            "quality, cost and storage."
+        )
     )
-    parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
-    parser.add_argument("--engine", choices=("v1", "v2"), default="v1")
+    parser.add_argument("--engines", type=_csv(tuple(ENGINES)), default=["v1", "v2"])
+    parser.add_argument("--suites", type=_csv(SUITES), default=list(SUITES))
+    parser.add_argument("--splits", type=_csv(SPLITS), default=list(SPLITS))
+    parser.add_argument("--size", choices=sorted(SIZES), default="medium")
+    parser.add_argument("--seeds", type=int, default=3)
+    parser.add_argument("--seed-offset", type=int, default=0)
     parser.add_argument(
-        "--profile",
-        choices=("both", "prompt_only", "prompt_first_history"),
-        default="both",
+        "--scenario-file", type=Path, action="append", default=[],
+        help="Extra scenarios in the documented JSON format (repeatable).",
     )
     parser.add_argument(
-        "--api-url",
-        default=os.getenv("MEMHAWK_API_URL", "http://localhost:11434/v1"),
+        "--api-url", default=os.getenv("MEMHAWK_API_URL", "http://localhost:11434/v1")
     )
     parser.add_argument("--api-key", default=os.getenv("MEMHAWK_API_KEY", "test"))
     parser.add_argument(
-        "--embed-model",
-        default=os.getenv("MEMHAWK_EMBED_MODEL", "embeddinggemma-2"),
+        "--embed-model", default=os.getenv("MEMHAWK_EMBED_MODEL", "embeddinggemma-2")
     )
-    parser.add_argument("--top-k", type=int, default=3)
-    parser.add_argument("--candidates", type=int, default=5)
-    parser.add_argument("--max-distance", type=float, default=1.2)
-    parser.add_argument("--prompt-weight", type=float, default=0.8)
-    parser.add_argument("--history-decay", type=float, default=0.7)
+    parser.add_argument(
+        "--offline", action="store_true",
+        help="Use deterministic hashing embeddings (harness tests only).",
+    )
     parser.add_argument("--warmup-runs", type=int, default=1)
-    parser.add_argument("--min-hit-rate", type=float, default=0.0)
-    parser.add_argument("--min-mrr", type=float, default=0.0)
-    parser.add_argument("--min-rejection-rate", type=float, default=0.0)
-    parser.add_argument("--min-overall-accuracy", type=float, default=0.0)
-    parser.add_argument("--max-contamination-rate", type=float, default=1.0)
+    parser.add_argument(
+        "--top-k", type=int, default=None,
+        help="Override the number of memories each engine returns.",
+    )
+    parser.add_argument(
+        "--set", dest="overrides", action="append", default=[],
+        metavar="ENGINE.setting=value",
+        help="Engine constructor setting, e.g. v2.max_retrieval_distance=1.0",
+    )
+    parser.add_argument("--bootstrap", type=int, default=2000)
+    parser.add_argument("--show-failures", type=int, default=10)
+    parser.add_argument("--reveal-holdout", action="store_true")
     parser.add_argument("--json-output", type=Path)
+    parser.add_argument("--gate-split", choices=SPLITS, default="holdout")
+    parser.add_argument("--min-success", type=float, default=0.0)
+    parser.add_argument("--min-recall", type=float, default=0.0)
+    parser.add_argument("--min-rejection", type=float, default=0.0)
+    parser.add_argument("--max-contamination", type=float, default=1.0)
     return parser
 
 
-def main() -> int:
-    args = build_parser().parse_args()
-    if args.top_k < 1 or args.candidates < args.top_k:
-        raise SystemExit("candidates must be greater than or equal to top-k >= 1")
-    if not args.max_distance >= 0.0:
-        raise SystemExit("max-distance must be zero or greater")
-    if args.warmup_runs < 0:
-        raise SystemExit("warmup-runs must be zero or greater")
-    if not 0.5 < args.prompt_weight <= 1.0:
-        raise SystemExit("prompt-weight must be greater than 0.5 and at most 1.0")
-    if not 0.0 < args.history_decay <= 1.0:
-        raise SystemExit("history-decay must be greater than 0.0 and at most 1.0")
-    quality_thresholds = {
-        "min-hit-rate": args.min_hit_rate,
-        "min-mrr": args.min_mrr,
-        "min-rejection-rate": args.min_rejection_rate,
-        "min-overall-accuracy": args.min_overall_accuracy,
-        "max-contamination-rate": args.max_contamination_rate,
-    }
-    for label, value in quality_thresholds.items():
-        if not 0.0 <= value <= 1.0:
-            raise SystemExit(f"{label} must be between 0.0 and 1.0")
+def check_gates(report: dict[str, Any], args: argparse.Namespace) -> list[str]:
+    failures = []
+    for name, data in report["engines"].items():
+        quality = data["quality"].get(args.gate_split)
+        if quality is None:
+            continue
+        checks = [
+            ("success", quality["success"], args.min_success, True),
+            ("recall", quality["recall"], args.min_recall, True),
+            ("rejection", quality["rejection"], args.min_rejection, True),
+            ("contamination", quality["contamination"], args.max_contamination, False),
+        ]
+        for label, value, limit, minimum in checks:
+            if value is None:
+                continue
+            if (minimum and value < limit) or (not minimum and value > limit):
+                relation = "below" if minimum else "above"
+                failures.append(
+                    f"{name}: {label} {value:.3f} is {relation} {limit:.3f} "
+                    f"({args.gate_split})"
+                )
+    return failures
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.seeds < 1:
+        raise SystemExit("--seeds must be at least 1")
+    if args.top_k is not None and args.top_k < 1:
+        raise SystemExit("--top-k must be at least 1")
+    for label in ("min_success", "min_recall", "min_rejection", "max_contamination"):
+        if not 0.0 <= getattr(args, label) <= 1.0:
+            raise SystemExit(f"--{label.replace('_', '-')} must be between 0 and 1")
+    args.overrides = parse_overrides(args.overrides)
 
     report = run_benchmark(args)
-    print_report(report)
+    print_report(report, args)
+
     if args.json_output:
+        if not args.reveal_holdout:
+            strip_holdout_details(report)
         args.json_output.parent.mkdir(parents=True, exist_ok=True)
         args.json_output.write_text(
-            json.dumps(report, indent=2) + "\n",
-            encoding="utf-8",
+            json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
         print(f"\nJSON report: {args.json_output}")
 
-    measured_profile = next(
-        (
-            profile
-            for profile in report["profiles"]
-            if profile["name"] == "prompt_first_history"
-        ),
-        report["profiles"][0],
-    )
-    if measured_profile["hit_rate_at_k"] < args.min_hit_rate:
-        print(
-            f"\nFAILED: hit rate {measured_profile['hit_rate_at_k']:.3f} "
-            f"is below {args.min_hit_rate:.3f}",
-            file=sys.stderr,
-        )
-        return 1
-    if measured_profile["mrr"] < args.min_mrr:
-        print(
-            f"\nFAILED: MRR {measured_profile['mrr']:.3f} "
-            f"is below {args.min_mrr:.3f}",
-            file=sys.stderr,
-        )
-        return 1
-    if (
-        measured_profile["rejection_rate"] is not None
-        and measured_profile["rejection_rate"] < args.min_rejection_rate
-    ):
-        print(
-            f"\nFAILED: rejection rate {measured_profile['rejection_rate']:.3f} "
-            f"is below {args.min_rejection_rate:.3f}",
-            file=sys.stderr,
-        )
-        return 1
-    if measured_profile["overall_accuracy"] < args.min_overall_accuracy:
-        print(
-            f"\nFAILED: overall accuracy {measured_profile['overall_accuracy']:.3f} "
-            f"is below {args.min_overall_accuracy:.3f}",
-            file=sys.stderr,
-        )
-        return 1
-    if (
-        measured_profile["contamination_rate"] is not None
-        and measured_profile["contamination_rate"]
-        > args.max_contamination_rate
-    ):
-        print(
-            f"\nFAILED: contamination rate "
-            f"{measured_profile['contamination_rate']:.3f} is above "
-            f"{args.max_contamination_rate:.3f}",
-            file=sys.stderr,
-        )
-        return 1
-    return 0
+    failures = check_gates(report, args)
+    for failure in failures:
+        print(f"FAILED: {failure}", file=sys.stderr)
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

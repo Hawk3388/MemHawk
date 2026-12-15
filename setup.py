@@ -10,11 +10,11 @@ def read_requirements():
 
 setup(
     name="memhawk",
-    version="1.1.2",
+    version="1.2.0",
     author="Arvid Bouziane",
     author_email="arvid.bouziane@icloud.com",
     packages=find_packages(),
-    package_data={"benchmarks": ["dataset.json"]},
+    package_data={"benchmarks": ["data/*.json"]},
     description="MemHawk is a universal program that stores past chat turns in a vector database and retrieves only the most relevant memories, so the AI receives a much smaller context window without losing important information.",
     long_description=read_readme(),
     long_description_content_type="text/markdown",

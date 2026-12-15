@@ -1,0 +1,130 @@
+{
+  "description": "Hand-written, deliberately messy conversations. Dev split: inspect failures and tune freely.",
+  "scenarios": [
+    {
+      "id": "hw-dev-startup-de",
+      "split": "dev",
+      "sessions": [
+        {
+          "day": 0,
+          "turns": [
+            {"user": "Moin! Ich bau gerade mit Selin eine App für Vereinsverwaltung, sie macht das ganze Design und ich das Backend. Kannst du mir helfen, die nächsten Wochen zu planen?", "assistant": "Klar! Lass uns mit den groben Meilensteinen anfangen: Backend-Grundgerüst, Design-System, Beta-Test mit ein paar Vereinen und dann der Launch. Hast du schon ein Zieldatum für den Launch?", "memory_keys": ["team.design"]},
+            {"user": "Ja, wir wollen am 15. März live gehen.", "assistant": "Gut, dann haben wir ungefähr zehn Wochen. Ich würde zwei Wochen Puffer vor dem 15. März einplanen, damit der Beta-Test nicht zu knapp wird.", "memory_keys": ["product.launch_date"]},
+            {"user": "Wo sollte ich das Backend hosten? Es ist ein kleines Django-Projekt mit Postgres.", "assistant": "Für den Anfang reicht ein einzelner Server völlig. Ein Hetzner CX22 kostet wenig, steht in Deutschland, was für die DSGVO angenehm ist, und du kannst Postgres direkt darauf betreiben. Wenn ihr wachst, kann man später immer noch auf einen Managed-Dienst umziehen.", "memory_keys": ["infra.hosting"]},
+            {"user": "Okay, machen wir so, Hetzner it is.", "assistant": "Super. Dann schreibe ich dir als Nächstes eine kleine Checkliste für den Server: Firewall, automatische Updates, Backups.", "memory_keys": ["infra.hosting"]},
+            {"user": "Kurze Zwischenfrage: wie war nochmal der Unterschied zwischen git merge und git rebase?", "assistant": "Merge führt zwei Zweige mit einem zusätzlichen Merge-Commit zusammen und erhält die Historie genau so, wie sie war. Rebase setzt deine Commits dagegen auf den neuesten Stand des Zielzweigs um und erzeugt eine lineare Historie. Für geteilte Branches ist Merge sicherer, für lokale Aufräumarbeiten ist Rebase praktisch.", "memory_keys": []},
+            {"user": "Für Zahlungen: Stripe oder Mollie?", "assistant": "Da eure Kunden fast nur deutsche Vereine sind, die gern per SEPA-Lastschrift zahlen, würde ich Mollie nehmen. Die Gebühren für SEPA sind niedrig und das Onboarding ist unkompliziert.", "memory_keys": ["product.payments"]},
+            {"user": "Überzeugt, wir nehmen Mollie.", "assistant": "Prima, dann plane ich die Mollie-Integration für die dritte Woche ein.", "memory_keys": ["product.payments"]}
+          ]
+        },
+        {
+          "day": 9,
+          "turns": [
+            {"user": "Selin hat heute die ersten Screens geschickt, sieht richtig gut aus. Sie hat sich für Inter als Schriftart entschieden.", "assistant": "Inter ist eine gute Wahl für Interfaces, sehr gut lesbar auch in kleinen Größen. Soll ich dir helfen, die Typografie-Skala im Frontend festzulegen?", "memory_keys": ["design.font"]},
+            {"user": "Später vielleicht. Was anderes: Ich hab Rückenschmerzen vom vielen Sitzen, hast du Tipps?", "assistant": "Steh mindestens einmal pro Stunde auf, stell den Bildschirm auf Augenhöhe und mach ein paar Minuten Mobilisation für Brustwirbelsäule und Hüfte. Wenn es nicht besser wird, lass es ärztlich abklären.", "memory_keys": []},
+            {"user": "Schlechte Nachrichten, der Beta-Test hat sich verzögert. Wir verschieben den Launch auf den 29. März.", "assistant": "Verstanden, neuer Launch-Termin ist der 29. März statt dem 15. März. Ich passe die Meilensteine entsprechend an.", "memory_keys": ["product.launch_date"]},
+            {"user": "Wie viele Vereine sind eigentlich im Beta-Test?", "assistant": "Das hast du mir noch nicht gesagt. Wenn du mir die Zahl nennst, kann ich die Feedback-Runden besser planen.", "memory_keys": []},
+            {"user": "Sechs Vereine, darunter der TSV Lindenau als größter mit 400 Mitgliedern.", "assistant": "Danke! Das ist eine gute Größe für eine Beta; den TSV Lindenau mit seinen 400 Mitgliedern solltest du als Lasttest nutzen.", "memory_keys": ["product.beta"]}
+          ]
+        },
+        {
+          "day": 20,
+          "turns": [
+            {"user": "Wir ziehen vom Hetzner-Server zu Fly.io um, weil wir keine Lust mehr auf Server-Wartung haben.", "assistant": "Nachvollziehbar. Mit Fly.io fällt die Wartung weg; denk daran, die Postgres-Datenbank vorher zu sichern und den Umzug in einem ruhigen Zeitfenster zu machen.", "memory_keys": ["infra.hosting"]},
+            {"user": "Kannst du mir eine kurze Mail an die Beta-Vereine formulieren, dass es bald losgeht?", "assistant": "Gerne: 'Liebe Vereine, vielen Dank für eure Geduld! Der Beta-Test startet in Kürze, ihr bekommt eure Zugangsdaten in den nächsten Tagen per Mail. Bei Fragen meldet euch jederzeit.'", "memory_keys": []},
+            {"user": "Selin wechselt übrigens ab nächstem Monat in Teilzeit, das Design übernimmt dann teilweise Jonas.", "assistant": "Danke für die Info. Dann sollten wir die Übergabe von Selin an Jonas gut dokumentieren.", "memory_keys": ["team.design"]},
+            {"user": "Was ist eigentlich ein guter Preis pro Verein und Monat?", "assistant": "Für kleine Vereine sind 9 bis 19 Euro im Monat üblich. Ihr könntet mit 12 Euro starten und einen Rabatt für Jahreszahlung anbieten.", "memory_keys": ["product.pricing"]},
+            {"user": "Wir nehmen 12 Euro im Monat, bei Jahreszahlung 120 Euro.", "assistant": "Gute Entscheidung, das ist leicht zu kommunizieren.", "memory_keys": ["product.pricing"]}
+          ]
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_session": 1,
+          "probes": [
+            {"id": "launch-updated", "kind": "updated", "query": "Wann ist nochmal unser Launch?", "expect": ["29. März"], "forbid": ["15. März"]},
+            {"id": "hosting", "kind": "direct", "query": "Bei welchem Anbieter läuft unser Server?", "expect": ["Hetzner"]},
+            {"id": "payments-implicit", "kind": "direct", "query": "Welchen Zahlungsanbieter haben wir gewählt?", "expect": ["Mollie"]},
+            {"id": "payments-followup", "kind": "followup", "query": "Für welchen Anbieter hatten wir uns da entschieden?", "history": [{"role": "user", "content": "Ich hab nochmal über die Zahlungsabwicklung nachgedacht."}, {"role": "assistant", "content": "Okay, was beschäftigt dich daran?"}], "expect": ["Mollie"]},
+            {"id": "designer", "kind": "direct", "query": "Wer kümmert sich bei uns ums Design?", "expect": ["Selin"]},
+            {"id": "font-en", "kind": "crosslingual", "query": "Which typeface did our designer choose?", "expect": ["Inter als Schriftart"]},
+            {"id": "tax-advisor", "kind": "negative_slot", "query": "Wie heißt unser Steuerberater?", "expect": []}
+          ]
+        },
+        {
+          "after_session": 2,
+          "probes": [
+            {"id": "hosting-updated", "kind": "updated", "query": "Wo hosten wir die App aktuell?", "expect": ["Fly.io"], "forbid": ["Hetzner"]},
+            {"id": "pricing", "kind": "direct", "query": "Was kostet unser Abo im Monat?", "expect": ["12 Euro"]},
+            {"id": "beta-en", "kind": "crosslingual", "query": "How many clubs are taking part in our beta test?", "expect": ["Sechs Vereine"]},
+            {"id": "launch-switch", "kind": "topic_switch", "query": "Ganz anderes Thema: wann gehen wir live?", "history": [{"role": "user", "content": "Lass uns kurz über die Preise reden."}, {"role": "assistant", "content": "Gern, was möchtest du dazu wissen?"}], "expect": ["29. März"], "forbid": ["15. März", "12 Euro"]},
+            {"id": "payments-and-hosting", "kind": "multi", "query": "Welchen Zahlungsanbieter nutzen wir und wo läuft der Server?", "expect": ["Mollie", "Fly.io"], "forbid": ["Hetzner"]},
+            {"id": "loadtest-noisy", "kind": "noisy_history", "query": "Mit welchem Verein machen wir den Lasttest?", "history": [{"role": "user", "content": "Ich hab Rückenschmerzen vom vielen Sitzen, hast du Tipps?"}, {"role": "assistant", "content": "Steh regelmäßig auf und stell den Bildschirm auf Augenhöhe."}, {"role": "user", "content": "Wie war nochmal der Unterschied zwischen merge und rebase?"}, {"role": "assistant", "content": "Merge erhält die Historie, Rebase macht sie linear."}], "expect": ["TSV Lindenau"]},
+            {"id": "other-club", "kind": "negative_entity", "query": "Wann startet der Beta-Test beim SV Grünhain?", "expect": []},
+            {"id": "domain", "kind": "negative_slot", "query": "Welche Domain haben wir registriert?", "expect": []}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hw-dev-runner-en",
+      "split": "dev",
+      "sessions": [
+        {
+          "day": 0,
+          "turns": [
+            {"user": "ok so I finally signed up for a half marathon!! its the Hamburg one on april 27", "assistant": "That's exciting, congratulations! With the race on April 27 you have a solid amount of time. How much are you running at the moment?", "memory_keys": ["race"]},
+            {"user": "like 15k a week, mostly slow", "assistant": "That's a good base. I'd build up by about 10 percent per week, keep most runs easy and add one longer run on the weekend.", "memory_keys": []},
+            {"user": "my left knee hurts sometimes after long runs tbh", "assistant": "Knee pain after long runs is common, often from increasing volume too quickly or weak hips. Keep the long run easy, add hip and glute strength work twice a week, and see a physio if it persists or gets sharper.", "memory_keys": []},
+            {"user": "booked a physio, Dr. Albers at the sports clinic, first appt next tuesday", "assistant": "Good call. Write down when the pain starts and how long it lasts so Dr. Albers has useful details.", "memory_keys": ["physio"]},
+            {"user": "random q, how long should i boil an egg for a soft yolk", "assistant": "About six to six and a half minutes from boiling water, then straight into cold water to stop the cooking.", "memory_keys": []},
+            {"user": "also fyi im lactose intolerant so dont suggest protein shakes with regular milk", "assistant": "Got it, I'll stick to lactose-free milk or plant-based options like soy or pea protein.", "memory_keys": ["diet"]}
+          ]
+        },
+        {
+          "day": 14,
+          "turns": [
+            {"user": "Dr Albers said its patellar tendon irritation, nothing serious. i should do eccentric squats 3x a week", "assistant": "Good news that it isn't serious. Eccentric squats on a decline board are a standard approach; do them slowly and keep the pain at a tolerable level.", "memory_keys": ["knee"]},
+            {"user": "what shoes would you recommend for long runs, i overpronate a bit", "assistant": "For mild overpronation, a stability shoe works well. The Brooks Adrenaline GTS 24 and the ASICS GT-2000 13 are popular options; try both on in a running store if you can.", "memory_keys": []},
+            {"user": "went with the adrenaline, feels great", "assistant": "Great choice, it should give you a bit more support on long runs.", "memory_keys": ["shoes"]},
+            {"user": "what's a good podcast for long runs", "assistant": "Pick something conversational you can follow at an easy pace, like a history or interview show; switch to music for the harder sessions.", "memory_keys": []},
+            {"user": "my weekly long run is on sundays now, usually 18k", "assistant": "Sounds good, Sunday long runs at 18 kilometers are right on track for a half marathon build.", "memory_keys": ["long_run"]}
+          ]
+        },
+        {
+          "day": 40,
+          "turns": [
+            {"user": "change of plans, hamburg sold out the corral I wanted so im switching to the Leipzig half on may 18 instead", "assistant": "No problem, Leipzig on May 18 gives you three extra weeks of preparation, which is good for the knee.", "memory_keys": ["race"]},
+            {"user": "can you make me a taper plan for the last two weeks", "assistant": "Sure: in the second to last week cut volume by about 30 percent but keep one short session at race pace. In race week run three short easy runs, two of them with a few strides, and rest the day before.", "memory_keys": []},
+            {"user": "knee is totally fine now btw, physio cleared me", "assistant": "That's great news! Keep a short version of the strength routine once a week so it stays that way.", "memory_keys": ["knee"]},
+            {"user": "how do i get rid of a side stitch while running", "assistant": "Slow down, breathe deeply and exhale as the foot opposite the stitch lands; pressing gently on the spot can help too.", "memory_keys": []}
+          ]
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_session": 1,
+          "probes": [
+            {"id": "race", "kind": "direct", "query": "which half marathon am I running?", "expect": ["Hamburg"]},
+            {"id": "physio", "kind": "direct", "query": "what's my physio's name?", "expect": ["Albers"]},
+            {"id": "knee-followup", "kind": "followup", "query": "what did the physio say it was again?", "history": [{"role": "user", "content": "my knee is acting up again"}, {"role": "assistant", "content": "Sorry to hear that. What's going on?"}], "expect": ["patellar tendon"]},
+            {"id": "shoes-de", "kind": "crosslingual", "query": "Welche Laufschuhe habe ich mir gekauft?", "expect": ["Adrenaline"]},
+            {"id": "shake-implicit", "kind": "noisy_history", "query": "can you suggest a post-run shake that works for me?", "history": [{"role": "user", "content": "how long should i boil an egg for a soft yolk"}, {"role": "assistant", "content": "About six minutes, then into cold water."}], "expect": ["lactose intolerant"]},
+            {"id": "heart-rate", "kind": "negative_slot", "query": "what's my resting heart rate?", "expect": []}
+          ]
+        },
+        {
+          "after_session": 2,
+          "probes": [
+            {"id": "race-date-updated", "kind": "updated", "query": "when is my race?", "expect": ["May 18"], "forbid": ["april 27"]},
+            {"id": "race-city-de", "kind": "crosslingual", "query": "In welcher Stadt laufe ich meinen Halbmarathon?", "expect": ["Leipzig"], "forbid": ["Hamburg one"]},
+            {"id": "long-run-switch", "kind": "topic_switch", "query": "actually never mind, which day is my long run?", "history": [{"role": "user", "content": "let's talk shoes for a sec"}, {"role": "assistant", "content": "Sure, what do you want to know about your shoes?"}], "expect": ["sunday"], "forbid": ["Adrenaline"]},
+            {"id": "physio-and-shoes", "kind": "multi", "query": "remind me of my physio's name and which shoes I bought", "expect": ["Albers", "Adrenaline"]},
+            {"id": "berlin", "kind": "negative_entity", "query": "when is my Berlin marathon?", "expect": []},
+            {"id": "club", "kind": "negative_slot", "query": "what's my running club called?", "expect": []}
+          ]
+        }
+      ]
+    }
+  ]
+}

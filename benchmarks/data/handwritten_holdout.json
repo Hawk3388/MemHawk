@@ -1,0 +1,126 @@
+{
+  "description": "Hand-written holdout conversations. Do not tune against individual probes here; use them to confirm improvements found on dev.",
+  "scenarios": [
+    {
+      "id": "hw-holdout-family-de",
+      "split": "holdout",
+      "sessions": [
+        {
+          "day": 0,
+          "turns": [
+            {"user": "Hi, kannst du mir helfen, den Familienalltag ein bisschen zu organisieren? Wir haben zwei Kinder, Emma (7) und Paul (4).", "assistant": "Sehr gerne! Erzähl mir am besten, welche festen Termine es pro Woche gibt, dann bauen wir daraus einen Wochenplan.", "memory_keys": []},
+            {"user": "Emma hat Schwimmkurs immer dienstags um 16:30 im Hallenbad Nord.", "assistant": "Notiert: Emmas Schwimmkurs ist dienstags um 16:30 im Hallenbad Nord.", "memory_keys": ["emma.swimming"]},
+            {"user": "Paul geht in die Kita Sonnenblume, Abholung spätestens um 15 Uhr.", "assistant": "Okay, Kita Sonnenblume, Abholung bis 15 Uhr. Soll ich daraus eine Erinnerung für die Abholung machen?", "memory_keys": ["paul.kita"]},
+            {"user": "Wichtig: Emma verträgt keine Erdbeeren, sie bekommt davon Ausschlag.", "assistant": "Verstanden, ich achte bei Rezeptideen und Snacks darauf, dass keine Erdbeeren drin sind.", "memory_keys": ["emma.allergy"]},
+            {"user": "Was kann man mit Kindern bei Regen am Wochenende machen?", "assistant": "Ein Indoor-Spielplatz, ein Besuch in der Bücherei, eine Höhle aus Decken bauen oder zusammen Kekse backen. Auch ein kleines Museum mit Mitmach-Ausstellung kommt bei Kindern meist gut an.", "memory_keys": []},
+            {"user": "Unser Babysitter heißt Lea, sie kann meistens freitags.", "assistant": "Gut zu wissen, sie hat also meistens freitags Zeit.", "memory_keys": ["babysitter"]}
+          ]
+        },
+        {
+          "day": 12,
+          "turns": [
+            {"user": "Der Schwimmkurs wurde verlegt, jetzt donnerstags um 17:00.", "assistant": "Danke, ich habe es angepasst: Emmas Schwimmkurs ist jetzt donnerstags um 17:00 statt dienstags.", "memory_keys": ["emma.swimming"]},
+            {"user": "Wir fahren in den Sommerferien nach Rügen, ins Ferienhaus Dünenblick in Binz, vom 21. Juli bis 4. August.", "assistant": "Klingt nach einem tollen Urlaub! Soll ich eine Packliste für die Kinder vorbereiten?", "memory_keys": ["vacation"]},
+            {"user": "Ja gerne, aber kurz.", "assistant": "Packliste: Badesachen, Sonnencreme, Sonnenhüte, Regenjacken, Sandspielzeug, Lieblingskuscheltier, Reiseapotheke und Snacks für die Fahrt.", "memory_keys": []},
+            {"user": "Wie bekomme ich Paul dazu, abends schneller einzuschlafen?", "assistant": "Feste Abendrituale helfen sehr: gleiche Reihenfolge jeden Abend, gedimmtes Licht, eine kurze Geschichte und kein Bildschirm in der letzten Stunde vor dem Schlafen.", "memory_keys": []},
+            {"user": "Oma Gisela hat am 3. September Geburtstag, die Kinder wollen ihr ein selbst gemaltes Fotobuch schenken.", "assistant": "Was für eine schöne Idee! Wenn ihr das Fotobuch bis Ende August bestellt, ist es rechtzeitig da.", "memory_keys": ["grandma.birthday"]}
+          ]
+        },
+        {
+          "day": 30,
+          "turns": [
+            {"user": "Kleine Änderung: Lea hört leider auf, ab sofort passt Frau Yilmaz von nebenan auf die Kinder auf.", "assistant": "Schade, aber gut, dass ihr so schnell Ersatz gefunden habt. Ich merke mir Frau Yilmaz als neue Babysitterin.", "memory_keys": ["babysitter"]},
+            {"user": "Hast du ein schnelles Abendessen, das Kinder mögen?", "assistant": "Ofengemüse mit Kartoffelspalten und Kräuterquark geht schnell und kommt bei Kindern meist gut an. Alles auf ein Blech, 25 Minuten in den Ofen, fertig.", "memory_keys": []},
+            {"user": "Paul hat jetzt doch eine Zusage für die Musikschule bekommen, Montag um 15:30 Rhythmik.", "assistant": "Glückwunsch an Paul! Das trage ich in den Wochenplan ein. Achtung, das ist knapp nach der Kita-Abholung um 15 Uhr.", "memory_keys": ["paul.music"]},
+            {"user": "Und der Urlaub verschiebt sich um eine Woche, also 28. Juli bis 11. August.", "assistant": "Alles klar, neuer Zeitraum für Binz: 28. Juli bis 11. August.", "memory_keys": ["vacation"]}
+          ]
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_session": 1,
+          "probes": [
+            {"id": "swimming-updated", "kind": "updated", "query": "Wann ist Emmas Schwimmkurs?", "expect": ["donnerstags um 17:00"], "forbid": ["dienstags um 16:30"]},
+            {"id": "kita", "kind": "direct", "query": "Wie heißt Pauls Kita?", "expect": ["Kita Sonnenblume"]},
+            {"id": "allergy-en", "kind": "crosslingual", "query": "What is Emma allergic to?", "expect": ["Erdbeeren"]},
+            {"id": "vacation-followup", "kind": "followup", "query": "Wie hieß nochmal unsere Unterkunft?", "history": [{"role": "user", "content": "Ich plane gerade den Sommerurlaub weiter."}, {"role": "assistant", "content": "Schön, wobei kann ich helfen?"}], "expect": ["Dünenblick"]},
+            {"id": "babysitter-noisy", "kind": "noisy_history", "query": "Wer passt freitags auf die Kinder auf?", "history": [{"role": "user", "content": "Wie bekomme ich Paul dazu, abends schneller einzuschlafen?"}, {"role": "assistant", "content": "Feste Abendrituale und gedimmtes Licht helfen."}, {"role": "user", "content": "Und was machen wir bei Regen am Wochenende?"}, {"role": "assistant", "content": "Bücherei, Indoor-Spielplatz oder Kekse backen."}], "expect": ["Babysitter heißt Lea"]},
+            {"id": "teacher", "kind": "negative_slot", "query": "Wie heißt Emmas Klassenlehrerin?", "expect": []}
+          ]
+        },
+        {
+          "after_session": 2,
+          "probes": [
+            {"id": "babysitter-updated", "kind": "updated", "query": "Wer ist aktuell unsere Babysitterin?", "expect": ["Frau Yilmaz"], "forbid": ["Babysitter heißt Lea"]},
+            {"id": "vacation-updated", "kind": "updated", "query": "Von wann bis wann sind wir auf Rügen?", "expect": ["28. Juli"], "forbid": ["21. Juli"]},
+            {"id": "paul-afternoons", "kind": "multi", "query": "Welche Termine hat Paul nachmittags, also Kita-Abholung und Musikschule?", "expect": ["Kita Sonnenblume", "Rhythmik"]},
+            {"id": "swimming-switch", "kind": "topic_switch", "query": "Anderes Thema: wann hat Emma Schwimmen?", "history": [{"role": "user", "content": "Ich überlege, was wir Oma Gisela noch schenken könnten."}, {"role": "assistant", "content": "Das Fotobuch ist schon eine tolle Idee, vielleicht noch eine Kleinigkeit dazu?"}], "expect": ["donnerstags um 17:00"], "forbid": ["dienstags um 16:30", "3. September"]},
+            {"id": "birthday-en", "kind": "crosslingual", "query": "When is grandma Gisela's birthday?", "expect": ["3. September"]},
+            {"id": "paul-swimming", "kind": "negative_entity", "query": "Wann hat Paul Schwimmkurs?", "expect": []},
+            {"id": "insurance", "kind": "negative_slot", "query": "Welche Krankenkasse haben wir?", "expect": []}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hw-holdout-team-en",
+      "split": "holdout",
+      "sessions": [
+        {
+          "day": 0,
+          "turns": [
+            {"user": "We're kicking off the Q3 platform work. Our CI currently runs on GitHub Actions and it's getting slow, builds take 25 minutes.", "assistant": "25 minutes is painful. Before switching providers, check for dependency caching, split the test suite across parallel jobs and skip unaffected packages in the monorepo. That alone often halves build times.", "memory_keys": ["ci"]},
+            {"user": "Priya is leading the on-call rotation this quarter.", "assistant": "Got it. Do you want me to draft an escalation policy she can review?", "memory_keys": ["oncall.lead"]},
+            {"user": "Sure.", "assistant": "Draft: page the primary on-call first, escalate to the secondary after 10 minutes without acknowledgement, and to the on-call lead after 20 minutes. Severity 1 incidents notify the lead immediately.", "memory_keys": []},
+            {"user": "What's the difference between a mutex and a semaphore?", "assistant": "A mutex allows exactly one holder at a time and is usually owned by the thread that locked it. A semaphore keeps a counter and lets up to N holders in, which is useful for limiting concurrent access to a pool of resources.", "memory_keys": []},
+            {"user": "Code freeze for the release is June 6.", "assistant": "Noted. I'd plan the last risky merges at least a week earlier.", "memory_keys": ["release.code_freeze"]},
+            {"user": "Public API rate limit should be 600 requests per minute per token.", "assistant": "Okay. Return 429 with a Retry-After header when the limit is hit.", "memory_keys": ["api.rate_limit"]}
+          ]
+        },
+        {
+          "day": 10,
+          "turns": [
+            {"user": "Caching didn't help enough, we're moving CI to Buildkite with our own runners.", "assistant": "Makes sense for heavy builds. You control the runner hardware; keep an eye on the maintenance effort for the agents.", "memory_keys": ["ci"]},
+            {"user": "For feature flags we picked Unleash, self-hosted.", "assistant": "Self-hosting gives you control over the data; put the server behind your SSO and enable audit logs.", "memory_keys": ["feature_flags"]},
+            {"user": "How do I write a good postmortem?", "assistant": "Describe the timeline, the impact and the contributing factors without blaming individuals, then list concrete follow-up actions with owners and due dates.", "memory_keys": []},
+            {"user": "Marketing wants the launch blog post on June 20.", "assistant": "Okay, that leaves time for a final round of QA after the code freeze.", "memory_keys": ["release.blog_post"]}
+          ]
+        },
+        {
+          "day": 25,
+          "turns": [
+            {"user": "Priya is out on parental leave from next week, Marco takes over as on-call lead.", "assistant": "Thanks for the heads-up. Make sure the paging tool is updated with the new lead.", "memory_keys": ["oncall.lead"]},
+            {"user": "We had to raise the rate limit to 1200 requests per minute for enterprise tokens; normal tokens stay at 600.", "assistant": "Okay, two tiers then: enterprise and standard tokens.", "memory_keys": ["api.rate_limit"]},
+            {"user": "Any tips for reviewing large pull requests?", "assistant": "Ask for a short description of intent first, review the riskiest files with fresh eyes, and request a split if the change mixes refactoring with new behaviour.", "memory_keys": []},
+            {"user": "Code freeze slipped to June 13 because of the payments bug.", "assistant": "Understood. That squeezes the gap before the June 20 blog post to one week.", "memory_keys": ["release.code_freeze"]}
+          ]
+        }
+      ],
+      "checkpoints": [
+        {
+          "after_session": 1,
+          "probes": [
+            {"id": "ci-updated", "kind": "updated", "query": "Which CI system are we using?", "expect": ["Buildkite"], "forbid": ["GitHub Actions"]},
+            {"id": "oncall", "kind": "direct", "query": "Who's leading on-call this quarter?", "expect": ["Priya"]},
+            {"id": "rate-limit-de", "kind": "crosslingual", "query": "Wie hoch ist das Rate Limit unserer öffentlichen API?", "expect": ["600 requests per minute"]},
+            {"id": "freeze-followup", "kind": "followup", "query": "When do we stop merging code?", "history": [{"role": "user", "content": "Let's go over the release timeline."}, {"role": "assistant", "content": "Sure, which milestone?"}], "expect": ["June 6"], "forbid": ["June 20"]},
+            {"id": "flags-noisy", "kind": "noisy_history", "query": "What tool did we choose for feature flags?", "history": [{"role": "user", "content": "What's the difference between a mutex and a semaphore?"}, {"role": "assistant", "content": "A mutex has one holder, a semaphore up to N."}, {"role": "user", "content": "How do I write a good postmortem?"}, {"role": "assistant", "content": "Timeline, impact, contributing factors, follow-ups."}], "expect": ["Unleash"]},
+            {"id": "region", "kind": "negative_slot", "query": "Which cloud region do we deploy to?", "expect": []}
+          ]
+        },
+        {
+          "after_session": 2,
+          "probes": [
+            {"id": "oncall-updated", "kind": "updated", "query": "Who's the on-call lead right now?", "expect": ["Marco"], "forbid": ["Priya"]},
+            {"id": "freeze-updated", "kind": "updated", "query": "When is the code freeze?", "expect": ["June 13"], "forbid": ["June 6"]},
+            {"id": "limit-and-flags", "kind": "multi", "query": "What's the rate limit for enterprise tokens and which feature flag tool do we use?", "expect": ["1200 requests per minute", "Unleash"]},
+            {"id": "ci-switch", "kind": "topic_switch", "query": "Unrelated, but which CI are we on now?", "history": [{"role": "user", "content": "I'm reviewing the launch blog post draft for marketing."}, {"role": "assistant", "content": "Nice, anything specific you want feedback on?"}], "expect": ["Buildkite"], "forbid": ["GitHub Actions", "June 20"]},
+            {"id": "oncall-de", "kind": "crosslingual", "query": "Wer vertritt Priya als On-Call-Lead?", "expect": ["Marco"]},
+            {"id": "q4-freeze", "kind": "negative_entity", "query": "When is the Q4 code freeze?", "expect": []},
+            {"id": "budget", "kind": "negative_slot", "query": "What's our monthly cloud budget?", "expect": []}
+          ]
+        }
+      ]
+    }
+  ]
+}
